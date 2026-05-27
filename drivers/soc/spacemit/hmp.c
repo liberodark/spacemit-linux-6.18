@@ -12,13 +12,22 @@
 #include <linux/proc_fs.h>
 #include <linux/uaccess.h>
 #include <linux/of.h>
+#include <linux/sysfs.h>
+#include <linux/kobject.h>
 #include <linux/soc/spacemit/spacemit-hmp.h>
 
+enum hmp_mode_e {
+	HMP_MODE_STRICT = 0,
+	HMP_MODE_PERMISSIVE = 1,
+	HMP_MODE_UNSAFE = 2,
+};
 
 static atomic_t system_suspending = ATOMIC_INIT(0);
+static enum hmp_mode_e hmp_mode = HMP_MODE_STRICT;
 
 static struct cpumask	regular_cpu_mask __read_mostly;
 static struct cpumask	ai_cpu_mask __read_mostly;
+static struct kobject	*hmp_kobj;
 
 int hmp_get_cpumask(struct cpumask *mask, hmp_type_e type)
 {
@@ -65,6 +74,10 @@ int hmp_map_ai_to_regular(struct cpumask *mask)
 int hmp_cpu_affinity_restrict(struct task_struct *p, const struct cpumask *new_mask)
 {
 	const struct cpumask *allowed_mask;
+
+	/* permissive and unsafe modes honour the caller's requested affinity */
+	if (READ_ONCE(hmp_mode) != HMP_MODE_STRICT)
+		return 0;
 
 	if (atomic_read(&system_suspending)) {
 		/* should not bind thread when systemm suspending */
@@ -217,6 +230,34 @@ bool hmp_set_default_cpumask(struct task_struct *p)
 		return !cpumask_empty(&p->cpus_mask);
 	}
 
+	/*
+	 * Permissive mode: regular (X100) and ai (A100) clusters have different
+	 * VLEN; migrating a vector task across them corrupts its state. Pin each
+	 * task to one cluster, round-robin, so all cores stay used.
+	 */
+	if (READ_ONCE(hmp_mode) == HMP_MODE_PERMISSIVE) {
+		static atomic_t rr = ATOMIC_INIT(0);
+		bool use_ai = atomic_inc_return(&rr) & 1;
+
+		p->thread_type = HMP_REGULAR;
+		_set_cpumask(p, use_ai ? &ai_cpu_mask : &regular_cpu_mask);
+		return !cpumask_empty(&p->cpus_mask);
+	}
+
+	/*
+	 * Unsafe mode: let tasks run on all online cpus. This crosses the VLEN
+	 * boundary, so vector code (crypto, vectorised memcpy, ...) may be
+	 * corrupted on migration. Only safe with vector crypto disabled, e.g.
+	 * OPENSSL_riscvcap=rv64gc.
+	 */
+	if (READ_ONCE(hmp_mode) == HMP_MODE_UNSAFE) {
+		p->thread_type = HMP_REGULAR;
+		cpumask_copy(&p->cpus_mask, cpu_online_mask);
+		p->nr_cpus_allowed = num_online_cpus();
+		p->cpus_ptr = &p->cpus_mask;
+		return !cpumask_empty(&p->cpus_mask);
+	}
+
 	/* Check if this is a per-CPU kernel thread that should keep its binding */
 	if ((p->flags & PF_KTHREAD) && is_per_cpu_kthread(p))
 		return true;
@@ -319,16 +360,62 @@ static ssize_t proc_set_thread_type(struct file *file, const char __user *buf,
 		return -EINVAL;
 
 	if (pid < 0)
-        return -EINVAL;
+		return -EINVAL;
 
 	ret = hmp_set_ai_thread(pid);
 	return ret == 0 ? count : ret;
 }
 
 static const struct proc_ops thread_type_proc_ops = {
+	.proc_read  = NULL,
 	.proc_write = proc_set_thread_type,
 };
 
+static ssize_t mode_show(struct kobject *kobj, struct kobj_attribute *attr,
+			 char *buf)
+{
+	const char *mode_str;
+
+	switch (READ_ONCE(hmp_mode)) {
+	case HMP_MODE_STRICT:     mode_str = "strict"; break;
+	case HMP_MODE_PERMISSIVE: mode_str = "permissive"; break;
+	case HMP_MODE_UNSAFE:     mode_str = "unsafe"; break;
+	default:                  mode_str = "unknown"; break;
+	}
+	return sysfs_emit(buf, "%s\n", mode_str);
+}
+
+static ssize_t mode_store(struct kobject *kobj, struct kobj_attribute *attr,
+			  const char *buf, size_t count)
+{
+	if (sysfs_streq(buf, "strict"))
+		WRITE_ONCE(hmp_mode, HMP_MODE_STRICT);
+	else if (sysfs_streq(buf, "permissive"))
+		WRITE_ONCE(hmp_mode, HMP_MODE_PERMISSIVE);
+	else if (sysfs_streq(buf, "unsafe"))
+		WRITE_ONCE(hmp_mode, HMP_MODE_UNSAFE);
+	else
+		return -EINVAL;
+	return count;
+}
+
+static ssize_t cpus_show(struct kobject *kobj, struct kobj_attribute *attr,
+			 char *buf)
+{
+	return sysfs_emit(buf, "regular: %*pbl\nai: %*pbl\n",
+			  cpumask_pr_args(&regular_cpu_mask),
+			  cpumask_pr_args(&ai_cpu_mask));
+}
+
+static struct kobj_attribute mode_attr = __ATTR_RW(mode);
+static struct kobj_attribute cpus_attr = __ATTR_RO(cpus);
+
+static struct attribute *hmp_attrs[] = {
+	&mode_attr.attr,
+	&cpus_attr.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(hmp);
 
 static int __init hmp_service_init(void)
 {
@@ -347,10 +434,32 @@ static int __init hmp_service_init(void)
 	/* create proc fs node for user set thread type */
 	if (!proc_create("set_ai_thread", 0222, NULL, &thread_type_proc_ops)) {
 		pr_err("Failed to create proc interface\n");
-		unregister_pm_notifier(&pm_notifier);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_pm;
+	}
+
+	/* create sysfs interface for mode toggle and cpumask introspection */
+	hmp_kobj = kobject_create_and_add("spacemit_hmp", kernel_kobj);
+	if (!hmp_kobj) {
+		pr_err("Failed to create sysfs kobject\n");
+		ret = -ENOMEM;
+		goto err_proc;
+	}
+
+	if (sysfs_create_groups(hmp_kobj, hmp_groups)) {
+		pr_err("Failed to create sysfs attribute groups\n");
+		ret = -ENOMEM;
+		goto err_kobj;
 	}
 
 	return 0;
+
+err_kobj:
+	kobject_put(hmp_kobj);
+err_proc:
+	remove_proc_entry("set_ai_thread", NULL);
+err_pm:
+	unregister_pm_notifier(&pm_notifier);
+	return ret;
 }
 late_initcall(hmp_service_init);
